@@ -86,7 +86,8 @@ if(_sycl_aot_devs MATCHES "(^|,)spir64(,|$)")
   string(REGEX REPLACE "(^|,)spir64" "" _sycl_aot_devs "${_sycl_aot_devs}")
   string(REGEX REPLACE "^,|,+$" "" _sycl_aot_devs "${_sycl_aot_devs}")
 endif()
-if(_sycl_aot_devs MATCHES "^(bmg|lnl)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(acm|dg2)")
+option(STRATA_SYCL_XMX_SG16 "Enable Xe2 sub-group 16 XMX kernels in JIT builds" OFF)
+if(STRATA_SYCL_XMX_SG16 OR (_sycl_aot_devs MATCHES "^(bmg|lnl)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(acm|dg2)"))
   add_compile_definitions(STRATA_XMX_SG16=1)   # pure Xe2 AOT: SG16 joint_matrix 8x16x16 + ESIMD DPAS only
 elseif(_sycl_aot_devs MATCHES "^(acm|dg2)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
   add_compile_definitions(STRATA_XMX_SG8_ONLY=1)   # pure Alchemist AOT: SG8 joint_matrix 8x8x16 only
@@ -158,7 +159,7 @@ endif()
 list(APPEND _sycl_flags -fsycl-default-sub-group-size=32)
 # One device module per kernel: the first launch of a kernel then loads only its own module. With the default
 # split the first launch in the prompt path (the embedding gather) paid 245 ms for the image it shared (2026-09-30).
-list(APPEND _sycl_link -fsycl-device-code-split=per_kernel)
+list(APPEND _sycl_link -fsycl-device-code-split=per_kernel -fsycl-max-parallel-link-jobs=8)
 list(APPEND _sycl_flags -fsycl-device-code-split=per_kernel)
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${_sycl_flags}>" -fp-model=precise -Wno-unused-parameter
                     -Wno-unused-variable -Wno-deprecated-declarations)
