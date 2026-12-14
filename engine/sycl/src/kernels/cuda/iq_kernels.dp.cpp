@@ -4843,13 +4843,13 @@ inline int gu_lanes() { static const int v = lanes_env("STRATA_GU_LANES"); retur
 inline int down_lanes() {
     static const int v = [] {
         if (std::getenv("STRATA_DOWN_LANES")) return lanes_env("STRATA_DOWN_LANES");
-        return strata::core::kCompiledGeometry.n_embd != 2560 ? 16 : kExpertLanes;
+        return strata::core::kCompiledGeometry.n_embd != 2560 ? 8 : kExpertLanes;
     }();
     return v;
 }
 bool g_iq2xxs_reuse = [] {
     const char* value = std::getenv("STRATA_SYCL_EXPERT_MULTI16");
-    return value && std::atoi(value) != 0;
+    return value ? std::atoi(value) != 0 : true;
 }();
 
 void launch_gu_iq2xxs_reuse(unsigned groups, dpct::queue_ptr stream, const unsigned long long* ptr,
