@@ -3739,8 +3739,8 @@ __dpct_inline__ void gr_fused_up_kernel(Args m, float* lo /*[T][LR]*/, float* pr
     }
 }
 
-// 2 rows per lane x 80 columns per sub-group on 2560-wide geometry (32 columns when N is not a multiple of 1280)
-constexpr int DOWN_RPL_F = 2, DOWN_KS_F = (N % (DSG * 80) == 0) ? 80 : 32;
+// 2 rows per lane x 80 columns per sub-group on 2560-wide geometry (64 on 2048-wide, 32 otherwise)
+constexpr int DOWN_RPL_F = 2, DOWN_KS_F = (N % (DSG * 80) == 0) ? 80 : ((N % (DSG * 64) == 0) ? 64 : 32);
 template <int T>
 void launch_fused_down(sycl::queue* st, const Args& m, Scratch sc) {
     constexpr int RPL = DOWN_RPL_F, KS = DOWN_KS_F;
