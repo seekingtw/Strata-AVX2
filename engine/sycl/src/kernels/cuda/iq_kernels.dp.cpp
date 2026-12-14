@@ -6803,10 +6803,14 @@ void launch_gu(dpct::dim3 grid, dpct::queue_ptr s,
         return;   // STRATA_IQ_DECODE_FAST=1
     if constexpr (TG == 21) {
 #if !STRATA_GRID_SLM
-        static const bool reuse = strata::bm_default_on("STRATA_IQ3S_GU_ROW_REUSE", s->get_device());
+        static const bool reuse = [] {
+            if (const char* e = std::getenv("STRATA_IQ3S_GU_ROW_REUSE")) return e[0] != '0';
+            return true;
+        }();
+        const auto gen = strata::intel_gpu_gen(s->get_device());
         if (reuse && !g_old_kernels && !g_split_multi && gu_lanes() == 8 &&
-            L.n_embd == 2560 && L.n_ff == 640 &&
-            strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+            L.tail_off == 0 && L.n_embd % 256 == 0 &&
+            gen == strata::IntelGpuGen::Battlemage) {
             static const bool logged = [] {
                 std::fprintf(stderr, "strata: IQ3_S two-row GU reuse enabled (8 lanes, SIMD16, direct activation reads)\n");
                 return true;
