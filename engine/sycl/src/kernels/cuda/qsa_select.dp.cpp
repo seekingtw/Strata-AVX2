@@ -884,20 +884,20 @@ __dpct_inline__ int block_excl_scan(int v, int *s_warp, int &total) {
     return r;
 }
 
-template <int PER>
 /*
 DPCT1110: The total declared local variable size in device function
 block_topk_reg_kernel exceeds 128 bytes and may cause high register pressure.
 Consult with your hardware vendor to find the total register size available and
 adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
+template <int PER, int WG_T = TK_T>
 __dpct_inline__ void block_topk_reg_kernel(const float *__restrict__ scores,
                                            const int32_t *__restrict__ steps,
                                            int64_t max_blocks, int64_t cap,
                                            int32_t *__restrict__ ids) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &hist =
-    *sycl::ext::oneapi::group_local_memory_for_overwrite<int[TK_T / 32][256]>(
+    *sycl::ext::oneapi::group_local_memory_for_overwrite<int[WG_T / 32][256]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &s_warp =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<int[33]>(
@@ -913,12 +913,12 @@ auto &hist =
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
 #pragma unroll
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t)j;
+        for (int64_t j = t; j < n_kv; j += WG_T) out[j] = (int32_t)j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
+    const int64_t per = (nb + WG_T - 1) / WG_T;       // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
@@ -955,7 +955,7 @@ auto &hist =
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
 #pragma unroll
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
+            for (int w2 = 0; w2 < WG_T / 32; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
         /*
@@ -1936,7 +1936,11 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     if (multi && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // STRATA_QSA_EARLY_EXIT=0 keeps the old staging (every CTA loads the queries first); the scores are the same bits
         static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
-        if (scores_transposed_on() && early) {   // opt-in: block_scores_multi_t_kernel, the same scores
+    // block_scores_multi_t_kernel reduces a block's (query, head) sums together; the same scores.  Opt-in on
+    // non-Battlemage, default on there (measured +0.5% at 4K and ~+1.5% at 16K on Lunar Lake).
+    const bool transposed = scores_transposed_on() ||
+        strata::bm_default_on("STRATA_QSA_SCORES_TRANSPOSED", strata::q_of(stream)->get_device(), true);
+    if (transposed && early) {
             switch (nq) {
                 case 1: launch_scores_transposed<1>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
                 case 2: launch_scores_transposed<2>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
@@ -2430,7 +2434,21 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                     });
     } else
 #endif
-        if (reach <= (int64_t)TK_T * TK_PER)
+    if (active_blocks > 0 && active_blocks <= 2048) {
+        constexpr int kSmallWg = 256;
+        constexpr int kSmallPer = 8;
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class block_topk_reg_kernel_small256,
+                                            dpct_kernel_scalar<kSmallPer>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, (unsigned)nq) *
+                                      sycl::range(1, 1, kSmallWg),
+                                  sycl::range(1, 1, kSmallWg)),
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                        block_topk_reg_kernel<kSmallPer, kSmallWg>(scores, steps, max_blocks,
+                                                                   cap, ids);
+                    });
+    } else if (reach <= (int64_t)TK_T * TK_PER)
         /*
         DPCT1049: The work-group size passed to the SYCL kernel may exceed
         the limit. To get the device limit, query
