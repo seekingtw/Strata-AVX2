@@ -2361,17 +2361,17 @@ void launch_kreg(const void* weights, const void* x_q8_1, float* y, int n_in, in
     const int tiles = (n_out + R - 1) / R;
     // Optional persistent grid: one work-group handles TPW tiles, so its activations are loaded once
     // and reused across all of them (the kernel already loops tiles with the grid stride).
-    // Default: 4 tiles per work-group on Battlemage/Lunar Lake.  The activation vector is loaded once
-    // per work-group before the tile loop, so fewer work-groups cut activation re-reads; 4 measured
-    // 13.21 -> 11.74 ms/flush over the dense kernels (TPW=2: 11.85, TPW=8: 12.81).  STRATA_KREG_TPW
-    // overrides (1 = one tile per work-group, the old grid).
+    // Default: 5 tiles per work-group on Battlemage/Lunar Lake.  The activation vector is loaded once
+    // per work-group before the tile loop, so fewer work-groups cut activation re-reads; 5 measured
+    // 13.21 -> 11.1-11.25 ms/flush over the dense kernels (TPW=4: 11.8, TPW=2: 11.85, TPW=8: 12.81),
+    // and AOT short decode 34.19 -> 34.78 tok/s (+1.7%).  STRATA_KREG_TPW overrides (1 = old grid).
     static const int kreg_tpw_env = [] {
         const char* e = std::getenv("STRATA_KREG_TPW");
         return e && e[0] ? std::atoi(e) : -1;
     }();
     const int kreg_tpw = kreg_tpw_env >= 0
         ? (kreg_tpw_env < 1 ? 1 : kreg_tpw_env)
-        : (strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage ? 4 : 1);
+        : (strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage ? 5 : 1);
     const int wgs = (tiles + kreg_tpw - 1) / kreg_tpw;
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(sycl::range<1>(2 * nsg * P + F::kTableWords), h);
