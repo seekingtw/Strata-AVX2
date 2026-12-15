@@ -2359,12 +2359,26 @@ void launch_kreg(const void* weights, const void* x_q8_1, float* y, int n_in, in
     const int nsg = L / KREG_SG;
     constexpr int P = kreg_p<R, NCOLS>();
     const int tiles = (n_out + R - 1) / R;
+    // Optional persistent grid: one work-group handles TPW tiles, so its activations are loaded once
+    // and reused across all of them (the kernel already loops tiles with the grid stride).
+    // Default: 4 tiles per work-group on Battlemage/Lunar Lake.  The activation vector is loaded once
+    // per work-group before the tile loop, so fewer work-groups cut activation re-reads; 4 measured
+    // 13.21 -> 11.74 ms/flush over the dense kernels (TPW=2: 11.85, TPW=8: 12.81).  STRATA_KREG_TPW
+    // overrides (1 = one tile per work-group, the old grid).
+    static const int kreg_tpw_env = [] {
+        const char* e = std::getenv("STRATA_KREG_TPW");
+        return e && e[0] ? std::atoi(e) : -1;
+    }();
+    const int kreg_tpw = kreg_tpw_env >= 0
+        ? (kreg_tpw_env < 1 ? 1 : kreg_tpw_env)
+        : (strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage ? 4 : 1);
+    const int wgs = (tiles + kreg_tpw - 1) / kreg_tpw;
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(sycl::range<1>(2 * nsg * P + F::kTableWords), h);
         auto k = [=](sycl::nd_item<1>) [[sycl::reqd_sub_group_size(16)]] {
             native_mmvq_kreg_kernel<F, NCOLS, R>(w, x, y, n_in, n_out, slm.get_multi_ptr<sycl::access::decorated::no>().get());
         };
-        const sycl::nd_range<1> nr(std::size_t(tiles) * L, L);
+        const sycl::nd_range<1> nr(std::size_t(wgs) * L, L);
         if constexpr (GRF == 256)
             h.parallel_for<dpct_kernel_name<class native_mmvq_kreg_grf256, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<R>>>(
                 nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, k);
