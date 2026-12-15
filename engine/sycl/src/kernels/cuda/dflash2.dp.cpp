@@ -17,6 +17,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kprof.hpp"
 
 #include <cfloat>
 #include <cmath>
@@ -64,7 +65,7 @@ inline void quant_block(const sycl::sub_group& sg, float v, int blk, int col, in
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 void conv_launch(sycl::queue* q, const float* x, const float* dyn, int dyn_stride, const float* base, const float* resid, float* out, int rows, int H, int group) {
     const int n = rows * H;
-    q->parallel_for(sycl::nd_range<1>((size_t) ((n + 255) / 256) * 256, 256), [=](nd_item<1> it) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) ((n + 255) / 256) * 256, 256), [=](nd_item<1> it) {
         const int i = (int) it.get_global_id(0);
         if (i >= n) return;
         const int b = i / H, c = i % H;
@@ -132,7 +133,7 @@ void df2_conv(const float* x, const float* dyn, int dyn_stride, const float* bas
 
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
     if (rows <= 0) return;
-    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) ((rows + 63) / 64) * 64, 64), [=](nd_item<1> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) ((rows + 63) / 64) * 64, 64), [=](nd_item<1> it) {
         const int i = (int) it.get_global_id(0);
         if (i < rows) pos[i] = pos0 + i;
     });
@@ -152,7 +153,7 @@ void df2_rope_inv(float theta, double* inv, void* stream) {
 void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, void* stream) {
     if (rows <= 0) return;
     const Df2CycTab ct = make_cyc_tab(theta);
-    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) rows * 64, 64), [=](nd_item<1> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) rows * 64, 64), [=](nd_item<1> it) {
         const int r = (int) it.get_group(0), i = (int) it.get_local_id(0);
         float c, s;
         rope_cs_cyc(ct.hi[i], ct.lo[i], pos[r], c, s);
@@ -164,7 +165,7 @@ void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, voi
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv_tab, float* table, void* stream) {
     if (rows <= 0) return;
     const float* cyc = reinterpret_cast<const float*>(inv_tab);
-    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) rows * 64, 64), [=](nd_item<1> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) rows * 64, 64), [=](nd_item<1> it) {
         const int r = (int) it.get_group(0), i = (int) it.get_local_id(0);
         float c, s;
         rope_cs_cyc(cyc[2 * i + 0], cyc[2 * i + 1], pos[r], c, s);
@@ -189,7 +190,7 @@ void df2_rope_table_cpu(const int32_t* pos, int rows, float theta, float* table)
 void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int32_t* pos, const float* rope_table, float* out, int slot_mod, int rows, int heads,
                    float eps, void* stream) {
     sycl::queue* q = strata::q_of(stream);
-    q->submit([&](sycl::handler& h) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> red(4, h), y(HD, h);
         h.parallel_for(sycl::nd_range<2>({(size_t) heads, (size_t) rows * HD}, {1, HD}), [=](nd_item<2> it) DF2_SG32 {
             const int hh = (int) it.get_group(0), r = (int) it.get_group(1), d = (int) it.get_local_id(1);
@@ -212,7 +213,7 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream) {
     const int n = rows * cols;
-    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) ((n + 255) / 256) * 256, 256), [=](nd_item<1> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) ((n + 255) / 256) * 256, 256), [=](nd_item<1> it) {
         const int i = (int) it.get_global_id(0);
         if (i >= n) return;
         const int r = i / cols, c = i % cols;
@@ -256,7 +257,7 @@ void df2_attention_impl(const float* q, const RingT* kring, const RingT* vring, 
     const int CK = g_attn_chunk != 0 ? g_attn_chunk : env_ck == 128 ? 128 : DF2_ATTN_CHUNK_AUTO;   // keys per work-group: 64 (33 chunks) or 128 (17)
     const int nch = CK == 128 ? kDf2MaxChunks : kDf2PartChunks;
     if (av == 2) {
-        qu->submit([&](sycl::handler& h) {
+        strata::kprof::kp(qu, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
             sycl::local_accessor<sycl::float4, 1> Qs(32 * AS4, h), Ks(32 * AS4, h), Ps(32 * PS4, h);
             sycl::local_accessor<float, 1> Sc(32 * 33, h), m_s(32, h), l_s(32, h), corr_s(32, h);
             sycl::local_accessor<unsigned char, 1> kvalid(32, h);
@@ -395,7 +396,7 @@ void df2_attention_impl(const float* q, const RingT* kring, const RingT* vring, 
             });
         });
     } else
-    qu->submit([&](sycl::handler& h) {
+    strata::kprof::kp(qu, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::float4, 1> Qs(32 * AS4, h), Ks(32 * AS4, h), Ps(32 * PS4, h);
         sycl::local_accessor<float, 1> Sc(32 * 33, h), m_s(32, h), l_s(32, h), corr_s(32, h);
         sycl::local_accessor<unsigned char, 1> kvalid(32, h);
@@ -533,7 +534,7 @@ void df2_attention_impl(const float* q, const RingT* kring, const RingT* vring, 
             }
         });
     });
-    qu->parallel_for(sycl::nd_range<1>((size_t) nqg * 32 * HD, HD), [=](nd_item<1> it) DF2_SG32 {
+    strata::kprof::kp(qu, __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) nqg * 32 * HD, HD), [=](nd_item<1> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
         const int a = (int) it.get_group(0);   // qgrp * 32 + qi
         const int qgrp = a >> 5, qi = a & 31, d = (int) it.get_local_id(0);
@@ -592,7 +593,7 @@ template <int WARPS, int R, int UNR, int NC>
 void gemm4_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows) {
     constexpr int SUBS = 8 / R;
     const size_t groups = (size_t) (rows / 8) * SUBS / WARPS;
-    q->parallel_for(sycl::nd_range<1>(groups * WARPS * 32, WARPS * 32), [=](nd_item<1> it) DF2_SG32 {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>(groups * WARPS * 32, WARPS * 32), [=](nd_item<1> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
         const int warp = (int) (it.get_local_id(0) >> 5), lane = (int) sg.get_local_linear_id();
         const int wi = (int) it.get_group(0) * WARPS + warp;
@@ -676,7 +677,7 @@ template <int R, int NC, int PAIRS, int UNR>
 void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows) {
     constexpr int SUBS = 8 / R;
     const size_t pairs = (size_t) (rows / 8) * SUBS;
-    q->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> slm((size_t) PAIRS * R * NC * 16, hd);
         hd.parallel_for(sycl::nd_range<1>((pairs / PAIRS) * PAIRS * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
             const sycl::sub_group sg = it.get_sub_group();
@@ -766,7 +767,7 @@ void gemm4p_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const floa
 
 // ---- planar quantization / norm kernels
 void quant_rows_launch(sycl::queue* q, const float* x, int K, int ncols, int8_t* xq, float* xd) {
-    q->parallel_for(sycl::nd_range<2>({(size_t) ncols, (size_t) ((K / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<2>({(size_t) ncols, (size_t) ((K / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
         const int col = (int) it.get_group(0), blk = (int) it.get_group(1) * 8 + (int) (it.get_local_id(1) >> 5), lane = (int) sg.get_local_linear_id();
         if (blk * 32 >= K) return;
@@ -830,7 +831,7 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
     sycl::queue* q = strata::q_of(stream);
     int8_t* xqi = static_cast<int8_t*>(xq);
-    q->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(8, hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](nd_item<1> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
@@ -859,7 +860,7 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
                     int block_len) {
     if (block_len != 0) throw std::invalid_argument("df2_conv_quant: block_len (R9700 2-branch drafter) is not on SYCL");
     int8_t* xqi = static_cast<int8_t*>(xq);
-    strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((H / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((H / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
         const int b = (int) it.get_group(0), blk = (int) it.get_group(1) * 8 + (int) (it.get_local_id(1) >> 5), lane = (int) sg.get_local_linear_id();
         if (blk * 32 >= H) return;
@@ -884,7 +885,7 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
     if (H > 3072) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     sycl::queue* q = strata::q_of(stream);
     int8_t* xqi = static_cast<int8_t*>(xq);
-    q->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(8, hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](nd_item<1> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
@@ -935,7 +936,7 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream) {
     sycl::queue* qu = strata::q_of(stream);
-    qu->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(qu, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) (q_heads + k_heads), (size_t) rows * HD}, {1, HD}), [=](nd_item<2> it) DF2_SG32 {
             const int hh = (int) it.get_group(0), r = (int) it.get_group(1), d = (int) it.get_local_id(1);
@@ -960,7 +961,7 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows, int heads,
                  float eps, void* stream, int64_t* tag, const int32_t* epoch_ptr) {
     sycl::queue* qu = strata::q_of(stream);
-    qu->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(qu, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) heads, (size_t) rows * HD}, {1, HD}), [=](nd_item<2> it) DF2_SG32 {
             const int h = (int) it.get_group(0), r = (int) it.get_group(1), d = (int) it.get_local_id(1);
@@ -983,7 +984,7 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows, int heads,
                       float eps, void* stream, int64_t* tag, const int32_t* epoch_ptr) {
     sycl::queue* qu = strata::q_of(stream);
-    qu->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(qu, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) heads, (size_t) rows * HD}, {1, HD}), [=](nd_item<2> it) DF2_SG32 {
             const int h = (int) it.get_group(0), r = (int) it.get_group(1), d = (int) it.get_local_id(1);
@@ -1006,7 +1007,7 @@ void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 work-items
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
     int8_t* xqi = static_cast<int8_t*>(xq);
-    strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((I / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((I / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
         const int b = (int) it.get_group(0), blk = (int) it.get_group(1) * 8 + (int) (it.get_local_id(1) >> 5), lane = (int) sg.get_local_linear_id();
         if (blk * 32 >= I) return;
@@ -1022,7 +1023,7 @@ void df2_q4_tile(const void* blocks_, void* qs_, void* dpl_, int n_in, int64_t c
     const uint8_t* blocks = static_cast<const uint8_t*>(blocks_);
     uint8_t* qs = static_cast<uint8_t*>(qs_);
     uint16_t* dpl = static_cast<uint16_t*>(dpl_);
-    strata::q_of(stream)->parallel_for(sycl::nd_range<1>((size_t) ((count + 255) / 256) * 256, 256), [=](nd_item<1> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>((size_t) ((count + 255) / 256) * 256, 256), [=](nd_item<1> it) {
         const int64_t b = (int64_t) it.get_global_id(0);
         if (b >= count) return;
         const int nb = n_in / 32;
@@ -1067,7 +1068,7 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
     sycl::queue* q = strata::q_of(stream);
-    q->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> vals(TK_CHUNK_MAX, hd), wv(8, hd);
         sycl::local_accessor<int, 1> wi(8, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) kDf2TopBlocks * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
@@ -1103,7 +1104,7 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
             }
         });
     });
-    q->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         constexpr int NC = kDf2TopBlocks * kDf2TopK;
         sycl::local_accessor<float, 1> sv(NC, hd), wv(8, hd);
         sycl::local_accessor<int, 1> si(NC, hd), wi(8, hd), wp(8, hd);
@@ -1158,7 +1159,7 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     sycl::queue* q = strata::q_of(stream);
     const size_t q4_row_bytes = static_cast<size_t>(rank / 32) * 18;
-    q->submit([&](sycl::handler& hd) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> vp(256, hd), sc(kDf2TopK, hd);
         sycl::local_accessor<int, 1> prev(1, hd);
         hd.parallel_for(sycl::nd_range<1>(256, 256), [=](nd_item<1> it) DF2_SG32 {
@@ -1218,7 +1219,7 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
-    strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((n_embd + 255) / 256) * 256}, {1, 256}), [=](nd_item<2> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((n_embd + 255) / 256) * 256}, {1, 256}), [=](nd_item<2> it) {
         const int64_t i = (int64_t) it.get_group(1) * 256 + (int64_t) it.get_local_id(1);
         const int r = (int) it.get_group(0);
         if (i >= n_embd) return;
@@ -1230,7 +1231,7 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride, int rows,
                 int64_t n_embd, int hc, void* stream) {
-    strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((n_embd + 255) / 256) * 256}, {1, 256}), [=](nd_item<2> it) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((n_embd + 255) / 256) * 256}, {1, 256}), [=](nd_item<2> it) {
         const int64_t i = (int64_t) it.get_group(1) * 256 + (int64_t) it.get_local_id(1);
         const int r = (int) it.get_group(0);
         if (i >= n_embd) return;
