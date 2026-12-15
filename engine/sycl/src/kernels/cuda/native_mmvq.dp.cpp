@@ -3461,8 +3461,16 @@ void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queu
     const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
-    static const int rpw_env = [] { const char* v = std::getenv("STRATA_Q6_HEAD_RPW"); return v ? std::atoi(v) : 1; }();
-    const int rpw = (NCOLS > 2 && rpw_env == 4) ? 2 : rpw_env;
+    static const int rpw_env = [] {
+        const char* v = std::getenv("STRATA_Q6_HEAD_RPW");
+        return v && v[0] ? std::atoi(v) : -1;
+    }();
+    // Row reuse: 4 rows per sub-group on Battlemage/Lunar Lake unless overridden (1-2 col: 4 rows;
+    // more columns: 2 rows).  Measured on the 248K head + 106K draft head: 8.56 -> 7.42 ms/flush,
+    // short decode 32.87 -> 33.84 tok/s; same output bits.  STRATA_Q6_HEAD_RPW=1 restores one row.
+    const int head_rpw = rpw_env >= 0 ? rpw_env
+                                      : (strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage ? 4 : 1);
+    const int rpw = (NCOLS > 2 && head_rpw == 4) ? 2 : head_rpw;
     const bool grf256 = mmvq_large_grf(s) ||
         (NCOLS >= 4 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage);
 #define STRATA_Q6P_RPW(RP) if (rpw == RP) { \
