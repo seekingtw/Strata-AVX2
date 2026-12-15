@@ -813,7 +813,13 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     const int64_t s = pos0 + n_new;
     stage(n_new, pos0, kRows, s, anchor);
     log_stage(pos0, n_new);
-    cs_->ext_oneapi_graph(*exec_[n_new]);
+    static const bool no_graph = [] { const char* e = std::getenv("STRATA_DF2_NO_GRAPH"); return e && e[0] == '1'; }();
+    if (no_graph) {
+        if (!record_context(taps, n_new, err)) return false;
+        if (!record_block(err)) return false;
+    } else {
+        cs_->ext_oneapi_graph(*exec_[n_new]);
+    }
     cs_->memcpy(h_out_, d_out_, 64 * 4);
     log_fetch(n_new);
     cs_->wait();

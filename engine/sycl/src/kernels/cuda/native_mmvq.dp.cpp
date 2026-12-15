@@ -2359,7 +2359,7 @@ void launch_kreg(const void* weights, const void* x_q8_1, float* y, int n_in, in
     const int nsg = L / KREG_SG;
     constexpr int P = kreg_p<R, NCOLS>();
     const int tiles = (n_out + R - 1) / R;
-    s->submit([&](sycl::handler& h) {
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(sycl::range<1>(2 * nsg * P + F::kTableWords), h);
         auto k = [=](sycl::nd_item<1>) [[sycl::reqd_sub_group_size(16)]] {
             native_mmvq_kreg_kernel<F, NCOLS, R>(w, x, y, n_in, n_out, slm.get_multi_ptr<sycl::access::decorated::no>().get());

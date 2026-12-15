@@ -4971,6 +4971,103 @@ void launch_down_row_reuse(unsigned groups, dpct::queue_ptr s,
         });
 }
 
+// K-split streaming down kernel for the 512-wide expert rows: one 16-lane subgroup splits the two
+// 256-value IQ blocks of a row, loads the group's activations once for a tile of R rows (each lane
+// keeps its 32-value q8_1 block in registers), and streams the R weight rows through it.  This
+// replaces R/2 redundant activation reads per row for the small-K down product.
+template <int TD, int R = 8>
+__dpct_inline__ void native_down_ksplit_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    static_assert(TD == 16 || TD == 18 || TD == 21 || TD == 22,
+                  "down ksplit covers the IQ formats with a Multi split");
+    using M = Multi<TD>;
+    constexpr int BS = TD == 22 ? sizeof(block_iq2_s) :
+                       TD == 21 ? sizeof(block_iq3_s) :
+                       TD == 18 ? sizeof(block_iq3_xxs) : sizeof(block_iq2_xxs);
+    auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int ng = *n_groups;
+    if ((int) it.get_group(1) >= ng) return;
+    const int lane = (int) it.get_local_linear_id();
+    const int kb = lane >> 3, sub = lane & 7, iqs = 2 * sub;
+    const int row0 = (int) it.get_group(2) * R;
+    const int hb = (int) (L.n_ff / 32);
+    const bool has_tail = L.tail_off != 0;
+    for (int g = (int) it.get_group(1); g < ng; g += (int) it.get_group_range(1)) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const float sd = has_tail ? ((const float*) (blob + L.tail_off))[2] : 1.0f;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        auto act = [&](int e, int* u, float& ds) {
+            M::acts(hq + (size_t) e * hb + (size_t) kb * 8, iqs, u, ds);
+        };
+        auto row_q8_dot = [&](const int* u, float ds, const MultiW& m) {
+            int s0 = 0, s1 = 0;
+#pragma unroll
+            for (int j = 0; j < M::NW / 2; ++j) s0 = ggml_cuda_dp4a(m.w[j], u[j], s0);
+#pragma unroll
+            for (int j = M::NW / 2; j < M::NW; ++j) s1 = ggml_cuda_dp4a(m.w[j], u[j], s1);
+            return M::finish(s0, s1, m, ds);
+        };
+        auto write_row = [&](int row, int e, int* u, float ds, const MultiW& m) {
+            float v = lanes_sum<16>(row_q8_dot(u, ds, m));
+            if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + row] = has_tail ? v * sd : v;
+        };
+        if (e1 - e0 <= 4) {
+            auto run = [&](auto ec) {
+                constexpr int E = decltype(ec)::value;
+                int u[E][M::NW];
+                float ds[E];
+#pragma unroll
+                for (int e = 0; e < E; ++e) act(e0 + e, u[e], ds[e]);
+                for (int r = 0; r < R; ++r) {
+                    const int row = row0 + r;
+                    if (row >= L.n_embd) break;
+                    MultiW m;
+                    M::prep(blob + L.down_off + (size_t) row * L.d_row, kb, iqs, m);
+#pragma unroll
+                    for (int e = 0; e < E; ++e) write_row(row, e0 + e, u[e], ds[e], m);
+                }
+            };
+            const int n = e1 - e0;
+            if (n == 4) run(std::integral_constant<int, 4>{});
+            else if (n == 3) run(std::integral_constant<int, 3>{});
+            else if (n == 2) run(std::integral_constant<int, 2>{});
+            else run(std::integral_constant<int, 1>{});
+        } else {
+            // Rare groups with more than 4 entries: keep the same kernel, reload the activations per row.
+            for (int r = 0; r < R; ++r) {
+                const int row = row0 + r;
+                if (row >= L.n_embd) break;
+                MultiW m;
+                M::prep(blob + L.down_off + (size_t) row * L.d_row, kb, iqs, m);
+                for (int e = e0; e < e1; ++e) {
+                    int u[M::NW];
+                    float ds;
+                    act(e, u, ds);
+                    write_row(row, e, u, ds, m);
+                }
+            }
+        }
+    }
+}
+
+template <int TD, int R = 8>
+void launch_down_ksplit(unsigned groups, dpct::queue_ptr s,
+                        const unsigned long long* ptr, const int32_t* start,
+                        const int32_t* ng, const int32_t* dst, const block_q8_1* hq,
+                        const NativeExpertLayout& L, float* out) {
+    const unsigned tiles = (unsigned) ((L.n_embd + R - 1) / R);
+    auto props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_ksplit, dpct_kernel_scalar<TD>, dpct_kernel_scalar<R>>>(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) tiles * 16),
+                          sycl::range<3>(1, 1, 16)), props,
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+            native_down_ksplit_kernel<TD, R>(ptr, start, ng, dst, hq, L, out);
+        });
+}
+
 // rows per lane group of the down row-reuse kernel: 0 off, 2 (default on Battlemage/Lunar Lake), 4 (env value 4)
 inline int down_row_reuse_rpl(const sycl::device& d) {
     static const int forced = [] {
@@ -4981,6 +5078,20 @@ inline int down_row_reuse_rpl(const sycl::device& d) {
     }();
     if (forced >= 0) return forced;
     return strata::intel_gpu_gen(d) == strata::IntelGpuGen::Battlemage ? 2 : 0;
+}
+
+inline bool down_ksplit_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_DOWN_KSPLIT"); return e && e[0] == '1'; }();
+    return v;
+}
+
+inline int down_ksplit_r() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_DOWN_KSPLIT_R");
+        const int n = e ? std::atoi(e) : 8;
+        return n == 4 ? 4 : (n == 16 ? 16 : 8);
+    }();
+    return v;
 }
 
 inline bool down_row_reuse_explicit() {
@@ -6903,6 +7014,15 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
     if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
+    if constexpr ((TD == 16 || TD == 18 || TD == 21 || TD == 22) && LN == 8) {
+        if (down_ksplit_on() && L.n_ff == 512) {
+            const int kr = down_ksplit_r();
+            if (kr == 4) launch_down_ksplit<TD, 4>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (kr == 16) launch_down_ksplit<TD, 16>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else launch_down_ksplit<TD, 8>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+    }
     if constexpr ((TD == 12 || TD == 16 || TD == 18 || TD == 21 || TD == 22) && LN == 8) {
         const int rpl = down_row_reuse_rpl(s->get_device());
         // Q4_K row reuse measured slower on Lunar Lake than the current down kernel, so it stays opt-in.
