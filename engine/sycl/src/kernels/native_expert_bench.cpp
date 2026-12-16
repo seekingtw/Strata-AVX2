@@ -56,7 +56,9 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    // The geometry comes from the GGUF rows themselves (shape: n_embd, n_ff, n_expert).  It used to be pinned to
+    // Flash-Next's 2560/640, which made the bench time a different shape than the pack it was pointed at.
+    int64_t H = 0, FF = 0, FF_FULL = 0;
     int failures = 0;
     dpct::queue_ptr s;
     s = dpct::get_current_device().create_queue(true);
@@ -79,6 +81,9 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight") t[r] = &ti;
         if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+        if (t[0]->shape.size() < 2) { std::printf("layer %d: gate/up shape %zu dims\n", l, t[0]->shape.size()); ++failures; continue; }
+        H = (int64_t) t[0]->shape[0];
+        FF_FULL = FF = (int64_t) t[0]->shape[1];
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
@@ -141,6 +146,111 @@ int main(int argc, char** argv) {
             K::native_expert_set_mode(m, phase);
             K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, G, NE, dxq, dscr, dout, s);
         };
+        // ---------------------------------------------------------------- streaming probes (mode <= -2)
+        // The row-reuse kernels read these blobs at 45-60 GB/s, far below the card's DRAM rate, and the question is
+        // whether that is the byte pattern (110-byte blocks, 27 bytes a lane) or the decode arithmetic behind each
+        // load.  A probe reads the same bytes with no decode at all, so the two can be told apart:
+        //   -2  the whole blob as one linear stream, 16-byte loads        (the ceiling for this fan-out)
+        //   -3  the kernel's own addresses: 8 lanes a row, each lane its quarter of every other block
+        //   -4  the same rows, but each lane takes a contiguous 1/8 of the row (the rewrite's shape)
+        if (mode <= -2) {
+            const int kind = -mode;
+            const unsigned gu_row = (unsigned) (f.up_off / (size_t) FF);
+            const size_t nblk = (size_t) (H / 256);                       // IQ blocks of a gate/up row
+            const size_t bs = nblk ? (size_t) gu_row / nblk : 0;          // bytes of one block
+            const unsigned rows_gu = (unsigned) (2 * FF);
+            const unsigned gx = (rows_gu + 32 * 2 - 1) / (32 * 2);
+            float* dsum = (float*) sycl::malloc_device(4, *s);
+            s->memset(dsum, 0, 16).wait();
+            const uint8_t* cblob = dblob;
+            const unsigned long long* cptr = dptr;
+            const size_t blob_bytes = blobs.size();
+            const size_t up_off = f.up_off;
+            auto probe = [&] {
+                if (kind == 2) {
+                    const size_t words = blob_bytes / 16;
+                    s->parallel_for(sycl::nd_range<1>(sycl::range<1>(((words + 255) / 256) * 256), sycl::range<1>(256)),
+                                    [=](sycl::nd_item<1> it) {
+                        const sycl::uint4* p = (const sycl::uint4*) cblob;
+                        unsigned acc = 0;
+                        for (size_t i = it.get_global_id(0); i < words; i += it.get_global_range(0)) {
+                            const sycl::uint4 v = p[i];
+                            acc += v.x() ^ v.y() ^ v.z() ^ v.w();
+                        }
+                        if (acc == 0xdeadbeefu) dsum[0] = (float) acc;
+                    });
+                    return;
+                }
+                if (kind == 5) {
+                    // The same linear stream with eight independent loads a thread: one load a thread (kind 2) is a
+                    // launch of three million threads and says more about the tail than about the memory system.
+                    const size_t words = blob_bytes / 16;
+                    const size_t nthr = (words + 7) / 8;
+                    s->parallel_for(sycl::nd_range<1>(sycl::range<1>(((nthr + 255) / 256) * 256), sycl::range<1>(256)),
+                                    [=](sycl::nd_item<1> it) {
+                        const sycl::uint4* p = (const sycl::uint4*) cblob;
+                        unsigned a0 = 0, a1 = 0;
+                        const size_t base = it.get_global_id(0) * 8;
+                        for (int j = 0; j < 8; j += 2) {
+                            const size_t i0 = base + (size_t) j, i1 = i0 + 1;
+                            if (i0 < words) { const sycl::uint4 v = p[i0]; a0 += v.x() ^ v.y() ^ v.z() ^ v.w(); }
+                            if (i1 < words) { const sycl::uint4 v = p[i1]; a1 += v.x() ^ v.y() ^ v.z() ^ v.w(); }
+                        }
+                        const unsigned acc = a0 ^ a1;
+                        if (acc == 0xdeadbeefu) dsum[0] = (float) acc;
+                    });
+                    return;
+                }
+                s->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, G, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+                                [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+                    const int rib = (int) it.get_local_id(2) / 8, sub = (int) it.get_local_id(2) % 8;
+                    const int row0 = (int) it.get_group(2) * (32 * 2) + rib;
+                    const uint8_t* blob = (const uint8_t*) cptr[it.get_group(1)];
+                    unsigned acc = 0;
+                    for (int r = 0; r < 2; ++r) {
+                        const int v = row0 + r * 32;
+                        if (v >= (int) rows_gu) continue;
+                        const uint8_t* base = blob + (v < (int) FF ? 0 : up_off) + (size_t) (v % (int) FF) * gu_row;
+                        if (kind == 3) {
+                            const int kb0 = sub / 4, iqs = sub % 4;
+                            for (size_t kb = (size_t) kb0; kb < nblk; kb += 2) {
+                                const uint32_t* w = (const uint32_t*) (base + kb * bs + (size_t) iqs * (bs / 4));
+                                for (int j = 0; j < 8; ++j) acc += w[j];
+                            }
+                        } else {
+                            const size_t slice = gu_row / 8;
+                            const uint32_t* w = (const uint32_t*) (base + (size_t) sub * slice);
+                            for (size_t j = 0; j + 4 <= slice; j += 4) acc += w[j / 4];
+                        }
+                    }
+                    if (acc == 0xdeadbeefu) dsum[0] = (float) acc;
+                });
+            };
+            auto ptime = [&] {
+                for (int i = 0; i < 10; ++i) probe();
+                s->wait();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) probe();
+                s->wait();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() * 1e3 / iters;
+            };
+            double best = 1e30;
+            for (int round = 0; round < 3; ++round) best = std::fmin(best, ptime());
+            const double bytes = (kind == 2 || kind == 5) ? (double) blob_bytes : (double) G * 2 * up_off;
+            std::printf("layer %2d %-7s/%-6s G %d T %d | probe %d (%s): %7.1f us  %3.0f GB/s  [blob %zu B, row %u B, block %zu B]\n",
+                        l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T, kind,
+                        kind == 2 ? "linear whole blob, 16B loads, 1 a thread"
+                                  : kind == 5 ? "linear whole blob, 16B loads, 8 a thread"
+                                              : kind == 3 ? "the kernel's addresses, 8 lanes a row"
+                                                          : "one row a lane slice, contiguous 1/8",
+                        best, bytes / best / 1e3, blob_bytes, gu_row, bs);
+            sycl::free(dsum, *s);
+            K::native_expert_set_mode(-1, 0);
+            for (void* p : {(void*) dblob, (void*) dx, (void*) dxq, (void*) dscr, (void*) dout, (void*) dptr,
+                            (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
+                sycl::free(p, *s);
+            continue;
+        }
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
         s->memset(dout, 0xff, got.size() * 4).wait();
         run(mref, 0);
