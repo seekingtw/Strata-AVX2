@@ -124,6 +124,10 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     }
     const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
     causal_ = dflash2_causal_attention(mode ? mode : "", kGeometryName);
+    // Opt-in override: the pack's training window (2048) is the default; the ring allows up to 2048.
+    // A shorter window (e.g. 640) cuts the drafter's attention cost and helped a highly repetitive
+    // long-list prompt (+5.5% at 16K in round 9), but hurt natural long documents (-1.8% at 12K).
+    if (const char* w = std::getenv("STRATA_DF2_WINDOW"); w && w[0]) window_ = std::atoi(w);
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > 8 ||
         HD_ != 128 || NH_ < 4 || NH_ % 4 != 0 ||
         NKV_ < 1 || (NH_ / 4) % NKV_ != 0 || (int64_t) NH_ + NKV_ > 65535 ||
