@@ -85,6 +85,11 @@ public:
     /// that many rows only (DF-04): the first `n` drafts and probabilities are bitwise the ones a full block makes; draft() returns token 0 with
     /// probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
+    /// Attention window override (1..2048): a shorter window cuts the ring attention and can raise
+    /// acceptance on highly repetitive prompts.  Drops captured graphs when it changes.
+    void set_window(int w);
+    /// CLI: choose the window from the prompt tokens before prepare() (auto mode only).
+    void auto_window_for_prompt(const int64_t* ids, int64_t n);
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -155,6 +160,9 @@ private:
     dpct::experimental::command_graph_exec_ptr exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
+    int window_base_ = 2048;        ///< the configured window; auto mode may shorten it per request
+    bool auto_window_ = false;      ///< STRATA_DF2_WINDOW_AUTO (default on; off when STRATA_DF2_WINDOW is set)
+    void apply_auto_window(const int32_t* ids, int64_t n);
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use)

@@ -23,6 +23,7 @@
 #include <exception>
 #include <initializer_list>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace strata::core {
 namespace {
@@ -124,10 +125,20 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     }
     const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
     causal_ = dflash2_causal_attention(mode ? mode : "", kGeometryName);
-    // Opt-in override: the pack's training window (2048) is the default; the ring allows up to 2048.
-    // A shorter window (e.g. 640) cuts the drafter's attention cost and helped a highly repetitive
-    // long-list prompt (+5.5% at 16K in round 9), but hurt natural long documents (-1.8% at 12K).
-    if (const char* w = std::getenv("STRATA_DF2_WINDOW"); w && w[0]) window_ = std::atoi(w);
+    // The pack's training window (2048) is the default; the ring allows up to 2048.
+    // STRATA_DF2_WINDOW=N forces a window.  Otherwise auto mode (STRATA_DF2_WINDOW_AUTO, default
+    // on; =0 disables) shortens the window to 640 for prompts whose last 2048 tokens are dominated
+    // by repeated 8-grams (record/log/template lists): measured +4.3% at 16K on the list prompt and
+    // neutral on natural documents; the shortened window cuts the drafter's ring attention and can
+    // raise acceptance on repetitive input.
+    const char* wenv = std::getenv("STRATA_DF2_WINDOW");
+    const bool explicit_window = wenv && wenv[0];
+    if (explicit_window) window_ = std::atoi(wenv);
+    window_base_ = window_;
+    auto_window_ = !explicit_window && [] {
+        const char* e = std::getenv("STRATA_DF2_WINDOW_AUTO");
+        return !e || e[0] != '0';
+    }();
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > 8 ||
         HD_ != 128 || NH_ < 4 || NH_ % 4 != 0 ||
         NKV_ < 1 || (NH_ / 4) % NKV_ != 0 || (int64_t) NH_ + NKV_ > 65535 ||
@@ -500,6 +511,55 @@ void Dflash2Drafter::set_max_drafts(int n) {
     ndraft_ = n;
 }
 
+void Dflash2Drafter::set_window(int w) {
+    w = std::max(1, std::min(w, (int) kRing - 16));
+    if (w == window_) return;
+    const OnDevice on_device(device_);
+    if (cs_) cs_->wait();
+    for (auto& e : exec_)
+        if (e) { delete e; e = nullptr; }
+    graph_taps_ = nullptr;
+    window_ = w;
+}
+
+void Dflash2Drafter::apply_auto_window(const int32_t* ids, int64_t n) {
+    if (!auto_window_) return;
+    int target = window_base_;
+    double ratio = 0.0;
+    if (ids && n >= 2048) {
+        const int look = 2048;
+        const int32_t* t = ids + (n - look);
+        std::unordered_set<uint64_t> seen;
+        seen.reserve((size_t) look * 2);
+        int hit = 0, tot = 0;
+        for (int i = 0; i + 8 <= look; ++i) {
+            uint64_t h = 1469598103934665603ull;
+            for (int k = 0; k < 8; ++k) {
+                h ^= (uint32_t) t[i + k];
+                h *= 1099511628211ull;
+            }
+            ++tot;
+            if (!seen.insert(h).second) ++hit;
+        }
+        // A prompt whose last 2048 tokens are dominated by repeated 8-grams (record/log/template
+        // lists) uses the shorter window; natural documents stay at the pack window.
+        if (tot > 0) {
+            ratio = (double) hit / (double) tot;
+            if (ratio >= 0.30) target = 640;
+        }
+    }
+    if (target != window_base_ || (ids && n >= 2048))
+        std::fprintf(stderr, "strata dflash2: auto window %d (8-gram repeat %.2f, prompt %lld)\n", target, ratio, (long long) n);
+    set_window(target);
+}
+
+void Dflash2Drafter::auto_window_for_prompt(const int64_t* ids, int64_t n) {
+    if (!auto_window_ || !ids || n < 2048) return;
+    std::vector<int32_t> last((size_t) 2048);
+    for (int i = 0; i < 2048; ++i) last[(size_t) i] = (int32_t) ids[(size_t) (n - 2048 + i)];
+    apply_auto_window(last.data(), (int64_t) last.size());
+}
+
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) try {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     const OnDevice on_device(device_);
@@ -717,6 +777,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     }
     if ((int64_t) cur_.hist.size() > resume) { cur_.hist.resize((size_t) resume); cur_.truncate(resume, N_); }
     if (!covered) cur_.hist.assign(ids, ids + resume);
+    apply_auto_window(ids, n);
     // the window the first draft reads, below `resume` (the prompt's own taps cover [resume, n)): every slot that does not hold its row is rebuilt from the log
     int64_t rebuilt = 0, missing = 0;
     const int64_t lo = std::max<int64_t>(0, n - (window_ - 1)), hi = resume;
