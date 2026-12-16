@@ -3759,6 +3759,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                const bool need_mixed_f32 =
+                    (half == 1 && (m.pp || i8_mode(m.cs) != 1 || gr_unfused() || m.Xs != reinterpret_cast<uint16_t*>(m.Dm))) ||
+                    (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0);
+                float* mixed_f32 = need_mixed_f32 ? m.mixed : nullptr;
                 bool upmixed = false;
                 if (hc_upmix() && T >= pf_switch_min_t() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
@@ -3797,18 +3801,19 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                      std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                                           mixed_f32, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
                 if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
                 if (upmixed) {
                 } else if (gr_unfused()) {
-                    gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                    gr_mix(m.xn, m.gated, mixed_f32, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                 } else {
-                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_f32, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+                m.gemm.begin_x_cache(m.mixed_h);
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
                     strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
                                                   (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
@@ -4006,35 +4011,39 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #endif
                         const int64_t sel_tile = std::min<int64_t>(8192, (int64_t) ((uint64_t) m.attn_batch *
                             strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) / (uint64_t) (nb * 4)));
+                        const int32_t last_nkv = step_table[(size_t)((t0 + nb - 1) * strata::kernels::kStepCount + strata::kernels::kStepNKv)];
+                        const int32_t last_w = step_table[(size_t)((t0 + nb - 1) * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
                         bool sel_done = false;
-                        if (sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 &&
-                            sel_tile >= 256) {
-                            try {
-                                for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
-                                    const int64_t nbk = std::min<int64_t>(sel_tile, active - b0);
+                        if (last_nkv > last_w) {
+                            if (sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 &&
+                                sel_tile >= 256) {
+                                try {
+                                    for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
+                                        const int64_t nbk = std::min<int64_t>(sel_tile, active - b0);
 #ifndef STRATA_SYCL_NO_ONEMKL
-                                    oneapi::mkl::blas::column_major::gemm(*m.cs, oneapi::mkl::transpose::trans,
-                                                                          oneapi::mkl::transpose::nontrans, nbk, nb * 4, 128,
-                                                                          1.0f, st.idx_pooled + b0 * 128, 128,
-                                                                          m.q_idx + t0 * kIdxQW, 128, 0.0f, m.attn_scratch,
-                                                                          sel_tile);
+                                        oneapi::mkl::blas::column_major::gemm(*m.cs, oneapi::mkl::transpose::trans,
+                                                                              oneapi::mkl::transpose::nontrans, nbk, nb * 4, 128,
+                                                                              1.0f, st.idx_pooled + b0 * 128, 128,
+                                                                              m.q_idx + t0 * kIdxQW, 128, 0.0f, m.attn_scratch,
+                                                                              sel_tile);
 #endif
-                                    strata::kernels::qsa_block_scores_reduce(m.attn_scratch, sel_tile, b0, nbk, st.idx_dead,
-                                                                             m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks,
-                                                                             m.sel_scores, m.cs);
+                                        strata::kernels::qsa_block_scores_reduce(m.attn_scratch, sel_tile, b0, nbk, st.idx_dead,
+                                                                                 m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks,
+                                                                                 m.sel_scores, m.cs);
+                                    }
+                                    sel_done = true;
+                                } catch (const std::exception& ex) {
+                                    static bool said = false;
+                                    if (!said) std::fprintf(stderr, "prefill: the GEMM block scores failed (%s); the warp kernel instead\n", ex.what());
+                                    said = true;
                                 }
-                                sel_done = true;
-                            } catch (const std::exception& ex) {
-                                static bool said = false;
-                                if (!said) std::fprintf(stderr, "prefill: the GEMM block scores failed (%s); the warp kernel instead\n", ex.what());
-                                said = true;
                             }
+                            if (!sel_done && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                                 steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                 m.cs, active)))
+                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                                  m.max_blocks, s, m.sel_scores, m.cs, active);
                         }
-                        if (!sel_done && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active)))
-                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
                     }
@@ -4821,6 +4830,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, kFF2, N) : 0;
                         const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, kFF) : 0;
                         pt.mark(kPfGather, cs);
+                        strata::prefill::i8::FlatQ fq_layer{};
+                        bool has_fq = false;
+                        bool skipped_xs_gather = false;
                         if (use_mmq) {
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed`
                             mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
@@ -4851,13 +4863,40 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                              m.bounds_host.size() * 4);
                             }
                         } else {
-                            if (!m.pp && m.Xs == reinterpret_cast<uint16_t*>(m.Dm)) {
-                                // Routing has consumed logits. Reuse that buffer for the 513 offsets.
-                                auto* starts = reinterpret_cast<int32_t*>(m.logits);
-                                m.cs->memcpy(starts, m.off.data(), (m.g->n_expert + 1) * sizeof(int32_t));
-                                bmg_rows::copy_expert_rows<true>(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, m.ids, starts);
-                            } else if (m.pp || !bmg_rows::scatter_expert_rows(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, K, N)) {
-                                gather_rows16(m.mixed_h, m.src_dev, m.Xs, rows_local, N, m.cs);   // the peer gathers its own rows
+                            const int i8m_pre = i8_mode(m.cs);
+                            const auto& f_pre = lay.fmt[(size_t) l];
+                            const bool ok_i8_pre = strata::core::kCompiledGeometry.n_embd == 2560
+                                ? ((f_pre.gu_type == 21 || f_pre.gu_type == 18 || f_pre.gu_type == 22 ||
+                                    (f_pre.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled())) &&
+                                   (f_pre.d_type == 20 || f_pre.d_type == 42) &&
+                                   f_pre.n_ff == 640 && f_pre.n_embd == 2560)
+                                : ((f_pre.gu_type == 21 || f_pre.gu_type == 18 || f_pre.gu_type == 22 || f_pre.gu_type == 23 ||
+                                    f_pre.gu_type == 17 || f_pre.gu_type == 29 ||
+                                    (f_pre.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
+                                    f_pre.gu_type == 12 || f_pre.gu_type == 13 || f_pre.gu_type == 14 || f_pre.gu_type == 8 || f_pre.gu_type == 7) &&
+                                   (f_pre.d_type == 20 || f_pre.d_type == 42 || f_pre.d_type == 23 ||
+                                    f_pre.d_type == 21 || f_pre.d_type == 18 || f_pre.d_type == 22 ||
+                                    f_pre.d_type == 17 || f_pre.d_type == 29 ||
+                                    (f_pre.d_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
+                                    f_pre.d_type == 12 || f_pre.d_type == 13 || f_pre.d_type == 14 || f_pre.d_type == 8 || f_pre.d_type == 7) &&
+                                   f_pre.n_ff >= 256 && f_pre.n_ff % 256 == 0 &&
+                                   f_pre.n_embd >= 256 && f_pre.n_embd % 256 == 0);
+                            if (!m.pp && !had_gu && !had_d && i8m_pre != 0 && lay.native && ok_i8_pre &&
+                                strata::prefill::i8::available(m.cs) &&
+                                strata::prefill::i8::flat_workspace((int) T, (int) N, fq_layer, m.cs)) {
+                                strata::prefill::i8::quantize_flat(m.mixed_h, (int) T, (int) N, fq_layer.xq, fq_layer.dx, m.cs);
+                                has_fq = true;
+                                if (i8m_pre == 1) skipped_xs_gather = true;
+                            }
+                            if (!skipped_xs_gather) {
+                                if (!m.pp && m.Xs == reinterpret_cast<uint16_t*>(m.Dm)) {
+                                    // Routing has consumed logits. Reuse that buffer for the 513 offsets.
+                                    auto* starts = reinterpret_cast<int32_t*>(m.logits);
+                                    m.cs->memcpy(starts, m.off.data(), (m.g->n_expert + 1) * sizeof(int32_t));
+                                    bmg_rows::copy_expert_rows<true>(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, m.ids, starts);
+                                } else if (m.pp || !bmg_rows::scatter_expert_rows(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, K, N)) {
+                                    gather_rows16(m.mixed_h, m.src_dev, m.Xs, rows_local, N, m.cs);   // the peer gathers its own rows
+                                }
                             }
                             // APR: Xs is this layer's private gathered copy (rotated in fp16 storage, fp32 arithmetic)
                             if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, rows_local, N, had_block, had_sx, m.cs);
@@ -5442,9 +5481,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                (f_i8.d_type == 20 || f_i8.d_type == 42) &&
                                f_i8.n_ff == 640 && f_i8.n_embd == 2560)
                             : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 || f_i8.gu_type == 23 ||
+                                f_i8.gu_type == 17 || f_i8.gu_type == 29 ||
                                 (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
                                 f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8 || f_i8.gu_type == 7) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42 || f_i8.d_type == 23 ||
+                                f_i8.d_type == 21 || f_i8.d_type == 18 || f_i8.d_type == 22 ||
+                                f_i8.d_type == 17 || f_i8.d_type == 29 ||
+                                (f_i8.d_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
                                 f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8 || f_i8.d_type == 7) &&
                                f_i8.n_ff >= 256 && f_i8.n_ff % 256 == 0 &&
                                f_i8.n_embd >= 256 && f_i8.n_embd % 256 == 0);
@@ -5562,7 +5605,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                     i8::Workspace ws8;
                                     pt.mark(kPfGemmGU, cs);
                                     if (i8::workspace(lo8, (int) N, f.n_ff, ws8, m.cs)) {
-                                        if (compact_input) {
+                                        if (has_fq) {
+                                            i8::gather_quantized(fq_layer.xq, fq_layer.dx, m.src_dev + xg_r0, lo8, (int) N, ws8.xq, ws8.dx, m.cs);
+                                        } else if (compact_input) {
                                             for (int i = 0; i < xg_n; ++i) {
                                                 i8::Layout one;
                                                 i8::make_layout(one, xg_c + i, 1);
@@ -5591,7 +5636,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                     if (!g_i8_failed.exchange(true))
                                         std::fprintf(stderr, "strata: the int8 expert kernels failed to launch (%s): the FP16 expert chain is used from here\n", ex.what());
                                 }
-                                if (compact_input && attempted_i8 && !done8) {
+                                if ((compact_input || skipped_xs_gather) && attempted_i8 && !done8) {
                                     // An INT8 launch may have overwritten some input slots. Reconstruct the
                                     // original gathered rows before the existing FP16 recovery path.
                                     int64_t row = xg_r0;
@@ -5752,7 +5797,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             try {
                         const int32_t e = order[j];
                             pt.mark(kPfDequant, cs);
-                            if (use_mmq) {
+                            strata::prefill::i8::FlatQ fq_layer{};
+                        bool has_fq = false;
+                        bool skipped_xs_gather = false;
+                        if (use_mmq) {
                                 // gather the expert into its group slot (GGUF blocks, unchanged or converted)
                                 const size_t q = j % MMQ_GROUP;
                                 if (group_gather) {
@@ -6196,7 +6244,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     normed = true;
                 } else if (wnn) {
                     const int64_t row_stride = ldx > 0 ? ldx : D;
-                    if (half == 0 && !core::is_qsa_layer(g, l) && !m.f16_io &&
+                    if (!m.f16_io &&
                         use_bmg_gdn_tiles(*m.cs, T) &&
                         N == strata::core::kCompiledGeometry.n_embd && N % 256 == 0 &&
                         HC == 4 && HC == strata::core::kCompiledGeometry.hc && row_stride % 2 == 0 &&

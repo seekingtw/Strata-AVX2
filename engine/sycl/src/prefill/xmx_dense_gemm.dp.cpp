@@ -259,7 +259,7 @@ class k_pk_f16; class k_pk_bf16;
 // the VNNI-2 packed B operand (a dword = two consecutive K of one column), so there is no repacking at all. Out-of-range rows and columns
 // read as zero and out-of-range stores are dropped by the block unit. K % 16 == 0, 64-byte aligned bases, pitches multiple of 16 bytes.
 #ifndef STRATA_ES_MT
-#define STRATA_ES_MT 2
+#define STRATA_ES_MT 4
 #endif
 #ifndef STRATA_ES_NT
 #define STRATA_ES_NT 2
@@ -285,15 +285,19 @@ void launch_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X,
     const unsigned y_w = (unsigned) N * 4 - 1, y_h = (unsigned) Tn - 1, y_p = (unsigned) ldy * 4 - 1;
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<STRATA_ES_GRF>};
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
-        h.parallel_for<Name>(sycl::nd_range<1>((size_t) gmb * gnb * 16, 1), props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<Name>(sycl::nd_range<1>((size_t) gmb * gnb * 16, 16), props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             using namespace sycl::ext::intel::esimd;
-            const int gid = (int) it.get_group(0);
-            // 4 x 4 blocks of tiles per run of 16 consecutive threads: a row block of A and a column block of B stay in the cache together
+            const int g = (int) it.get_group(0), r = (int) it.get_local_id(0);
+            // 4 x 4 blocks of tiles co-located in one 16-thread WG so A and B share L1 on one Xe2 core
             const int grp = 4;
-            const int per = grp * grp;
-            const int g = gid / per, r = gid % per;
-            const int gm = gmb;
-            const int mt = ((g % gm) * grp + r / grp), nt = ((g / gm) * grp + r % grp);
+            int mt, nt;
+            if (gmb > gnb) {
+                mt = ((g / gnb) * grp + r / grp);
+                nt = ((g % gnb) * grp + r % grp);
+            } else {
+                mt = ((g % gmb) * grp + r / grp);
+                nt = ((g / gmb) * grp + r % grp);
+            }
             if (mt >= ntm || nt >= ntn) return;
             const int m0 = mt * TM, n0 = nt * TN;
             simd<float, 128> acc[MT][NT];
@@ -301,13 +305,14 @@ void launch_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X,
             for (int i = 0; i < MT; ++i)
 #pragma unroll
                 for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+            sycl::ext::oneapi::experimental::properties l12p{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
             for (int k = 0; k < K; k += 16) {
                 const int kd = k / 2;
-                simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+                simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0, l12p);
                 simd<int, 128> b[NT];
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
-                    simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j);
+                    simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, n0 + 16 * j, l12p);
                     b[j] = bw.template bit_cast_view<int>();
                 }
 #if STRATA_ES_PF > 0
@@ -332,12 +337,11 @@ void launch_esimd(sycl::queue& q, const uint16_t* W, int lda, const uint16_t* X,
             for (int i = 0; i < MT; ++i)
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
-                    simd<float, 128> v = acc[i][j] * alpha;
+                    acc[i][j] *= alpha;
                     if (beta != 0.0f) {
-                        simd<float, 128> o = load_2d<float, 16, 8, 1, false, false>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
-                        v += o * beta;
+                        acc[i][j] += load_2d<float, 16, 8, 1, false, false>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i) * beta;
                     }
-                    store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, v);
+                    store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, acc[i][j]);
                 }
         });
     });

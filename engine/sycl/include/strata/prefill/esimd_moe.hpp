@@ -75,8 +75,18 @@ struct Workspace {
 };
 bool workspace(const Layout& lo, int K, int n_ff, Workspace& ws, void* stream);
 
-/// FP16 rows X[row0[n]][K] -> int8 tiles + scales.
-void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float* dx, void* stream);
+/// FP16 rows X[row0[n]][K] -> int8 tiles + scales (optional sx = dx * sum(q) per 32 values).
+void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float* dx, void* stream, float* sx = nullptr);
+
+/// Flat per-token int8 quantization buffer + quantize-once / gather-quantized helpers for MoE.
+struct FlatQ {
+    int8_t* xq = nullptr;
+    float* dx = nullptr;
+};
+bool flat_workspace(int T, int K, FlatQ& fq, void* stream);
+void quantize_flat(const uint16_t* X, int T, int K, int8_t* q_flat, float* dx_flat, void* stream);
+void gather_quantized(const int8_t* q_flat, const float* dx_flat, const int32_t* src, const Layout& lo, int K,
+                      int8_t* Xq, float* dx, void* stream);
 
 /// GU[row][v] (FP32, row stride 2 * n_ff), v = 2 r gate row r, 2 r + 1 up row r (the interleave swiglu_interleaved reads), for the
 /// rows of the group.  blob[i] holds expert i's gate rows at 0 and its up rows at up_off (ggml IQ3_S rows, K a multiple of 256).
@@ -90,5 +100,9 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
 /// Dm[row][n_embd] (FP32) = Hq . down^T, down rows (n_embd of them, K = n_ff) in ggml type d_type at blob[i] + down_off.
 bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, const Layout& lo, int n_ff, const int8_t* Hq,
           const float* dh, float* Dm, void* stream);
+
+/// Dense Y[T][N] (FP32) = Xq . W^T using SLM weight reuse across WGT * MT_DENSE rows per workgroup.
+bool dense_gemm(int w_type, const uint8_t* W_blocks, int N, int T, int K, const int8_t* Xq, const float* dx, float* Y,
+                void* stream, const float* sx = nullptr);
 
 }  // namespace strata::prefill::i8

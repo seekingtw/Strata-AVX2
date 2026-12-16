@@ -90,6 +90,9 @@ public:
     /// Contract: X_fp8 must be allocated and zero-padded to ((T + 15) & ~15) * K bytes; X_sf to ((T + 127) & ~127) * (((K/32)+3)&~3) bytes.
     bool bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
                              int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f);
+    /// Cache quantized X rows in i8::workspace across consecutive native() calls on the same read-only buffer.
+    void begin_x_cache(const uint16_t* X) { cached_x_target_ = X; cached_x_ready_ = false; }
+    void end_x_cache() { cached_x_target_ = nullptr; cached_x_ready_ = false; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -176,6 +179,10 @@ private:
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     bool mxfp8_nocache_ = false;
+    const uint16_t* cached_x_target_ = nullptr;
+    int64_t cached_x_T_ = 0;
+    int64_t cached_x_K_ = 0;
+    bool cached_x_ready_ = false;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

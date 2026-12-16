@@ -13,6 +13,7 @@
 #include <dpct/blas_utils.hpp>
 #endif
 #include "strata/prefill/xmx_dense_gemm.hpp"
+#include "strata/prefill/esimd_moe.hpp"
 
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
@@ -772,6 +773,52 @@ void bmg_gdn_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const ui
 }
 void gemm(sycl::queue& q, const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
                  int64_t ldy, float beta) {
+    if (beta == 0.0f && T >= 4 && N <= 4 && (K & 1) == 0) {
+        const int64_t t4 = T & ~3LL;
+        const int64_t nsg = (t4 / 4);
+        const int64_t wgs = (nsg + kSgPerWg - 1) / kSgPerWg;
+        q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)(wgs * kSgPerWg * kLanes)), sycl::range<1>(kSgPerWg * kLanes)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+            if (id >= nsg) return;
+            const int64_t t0 = id * 4;
+            const uint32_t* xr0 = reinterpret_cast<const uint32_t*>(X + (t0 + 0) * ldx);
+            const uint32_t* xr1 = reinterpret_cast<const uint32_t*>(X + (t0 + 1) * ldx);
+            const uint32_t* xr2 = reinterpret_cast<const uint32_t*>(X + (t0 + 2) * ldx);
+            const uint32_t* xr3 = reinterpret_cast<const uint32_t*>(X + (t0 + 3) * ldx);
+            const uint32_t* wr[4];
+            for (int o = 0; o < 4; ++o) wr[o] = reinterpret_cast<const uint32_t*>(W + (o < N ? o : 0) * K);
+            float acc[4][4] = {};
+            const int lane = (int) sg.get_local_linear_id();
+            for (int64_t k2 = lane; k2 < K / 2; k2 += kLanes) {
+                uint32_t wv[4];
+#pragma unroll
+                for (int o = 0; o < 4; ++o) wv[o] = wr[o][k2];
+                const uint32_t xv[4] = {xr0[k2], xr1[k2], xr2[k2], xr3[k2]};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float x0 = bf16lo(xv[r]), x1 = bf16hi(xv[r]);
+#pragma unroll
+                    for (int o = 0; o < 4; ++o) {
+                        acc[r][o] = sycl::fma(bf16lo(wv[o]), x0, acc[r][o]);
+                        acc[r][o] = sycl::fma(bf16hi(wv[o]), x1, acc[r][o]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                for (int o = 0; o < N; ++o) {
+                    const float s = sycl::reduce_over_group(sg, acc[r][o], sycl::plus<float>());
+                    if (lane == 0) Y[(t0 + r) * ldy + o] = s;
+                }
+            }
+        });
+        if (t4 == T) return;
+        X += t4 * ldx;
+        Y += t4 * ldy;
+        T -= t4;
+    }
     const int64_t nblk = (N + kOut - 1) / kOut;
     const int64_t total_sg = T * nblk;
     const int64_t wgs = (total_sg + kSgPerWg - 1) / kSgPerWg;
@@ -926,9 +973,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             constexpr int64_t kGdnOut = strata::core::kCompiledGeometry.ssm_v_heads;
             constexpr int64_t kGdnIn  = strata::core::kCompiledGeometry.n_embd;
             if (kGdnOut > 0 && kGdnOut % 4 == 0 && kGdnIn % 32 == 0 &&
-                N == kGdnOut && K == kGdnIn && ldy == 2 * kGdnOut && beta == 0.0f && T % 4 == 0 && use_bmg_gdn_tiles(queue, T))
-                strata_bf16_det::bmg_gdn_projection(queue, X, xs, W, Y, T, ldy);
-            else
+                N == kGdnOut && K == kGdnIn && ldy == 2 * kGdnOut && beta == 0.0f && T >= 4 && use_bmg_gdn_tiles(queue, T)) {
+                const int64_t t4 = T & ~3LL;
+                strata_bf16_det::bmg_gdn_projection(queue, X, xs, W, Y, t4, ldy);
+                if (t4 < T)
+                    strata_bf16_det::gemm(queue, X + t4 * xs, xs, W, Y + t4 * ldy, T - t4, N, K, ldy, beta);
+            } else
                 strata_bf16_det::gemm(queue, X, xs, W, Y, T, N, K, ldy, beta);
             return;
         }
@@ -1113,6 +1163,46 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= 0) ldx = K;
+    static const bool dense_i8 = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8");
+        return v && v[0] != 0 && v[0] != '0';
+    }();
+    if (X != cached_x_target_) { cached_x_target_ = nullptr; cached_x_ready_ = false; }
+    if (dense_i8 && beta == 0.0f && ldx == K && ldy == N && T >= 32 && K == 2048 && N % 16 == 0 &&
+        (reinterpret_cast<uintptr_t>(W_blocks) & 3u) == 0 && strata::prefill::i8::available(stream_)) {
+        namespace i8 = strata::prefill::i8;
+        i8::Layout lo;
+        const int32_t cnt = (int32_t) T;
+        i8::make_layout(lo, &cnt, 1);
+        i8::Workspace ws;
+        if (i8::workspace(lo, (int) K, (int) K, ws, stream_)) {
+            const bool cache_hit = cached_x_ready_ && X == cached_x_target_ && T == cached_x_T_ && K == cached_x_K_;
+            if (!cache_hit) i8::quantize_rows(X, lo, (int) K, ws.xq, ws.dx, stream_, ws.dh);
+            if (i8::dense_gemm(ggml_type, reinterpret_cast<const uint8_t*>(W_blocks), (int) N, (int) T, (int) K, ws.xq, ws.dx, Y, stream_, ws.dh)) {
+                if (X == cached_x_target_) { cached_x_T_ = T; cached_x_K_ = K; cached_x_ready_ = true; }
+                return;
+            }
+            cached_x_ready_ = false;
+        }
+    }
+    static const bool native_i8 = [] {
+        const char* v = std::getenv("STRATA_NATIVE_I8");
+        return v && v[0] != 0 && v[0] != '0';
+    }();
+    if (native_i8 && beta == 0.0f && ldx == K && ldy == N && T >= 32 && K % 256 == 0 && N % 128 == 0 &&
+        (reinterpret_cast<uintptr_t>(W_blocks) & 3u) == 0 && strata::prefill::i8::available(stream_)) {
+        namespace i8 = strata::prefill::i8;
+        i8::Layout lo;
+        const int32_t cnt = (int32_t) T;
+        i8::make_layout(lo, &cnt, 1);
+        i8::Workspace ws;
+        if (i8::workspace(lo, (int) K, 256, ws, stream_)) {
+            const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(W_blocks);
+            i8::quantize_rows(X, lo, (int) K, ws.xq, ws.dx, stream_);
+            if (i8::down(ggml_type, &w_ptr, 0, (int) N, lo, (int) K, ws.xq, ws.dx, Y, stream_))
+                return;
+        }
+    }
     auto multiply = [&](int64_t n, float* out) {
         workload_trace::Scope trace("gemm.native_f16_to_f32", stream_, T, n, K, ldx, ldy, ggml_type);
         const float alpha = 1.0f;
