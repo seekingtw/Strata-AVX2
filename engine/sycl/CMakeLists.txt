@@ -476,7 +476,7 @@ if(_tla_attn_enabled)
   set(_tla_attn ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_tla.dp.cpp)
   target_sources(strata_kernels PRIVATE ${_tla_attn})
   set_property(SOURCE ${_tla_attn} APPEND PROPERTY COMPILE_OPTIONS
-    "-isystem" "${_tla_attn_dir}/include")
+    "-I${_tla_attn_dir}/include")
   set_property(SOURCE ${_tla_attn} APPEND PROPERTY COMPILE_DEFINITIONS
     CUTLASS_ENABLE_SYCL SYCL_INTEL_TARGET CUTLASS_ENABLE_HEADERS_ONLY)
   target_compile_definitions(strata_prefill PRIVATE STRATA_SYCL_TLA_ATTN=1)
