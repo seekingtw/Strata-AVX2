@@ -1,77 +1,65 @@
 #pragma once
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "strata/kprof.hpp"
 #include "strata/core/geometry.hpp"
 namespace strata::prefill::bmg_gdn_residual {
 constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc;
-constexpr int K_STEPS = N / 256;
-inline uint16_t bf(float v) {
-    auto u = sycl::bit_cast<uint32_t>(v);
-    return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
-}
-// Each work-item handles two original channels. Fold the same eight warp sums
-// in the same FP32 order as gr_write_norm_rs_kernel.
+// 1 work-group of 8 ESIMD threads per token: reads bo once, updates r[HC],
+// reduces all HC channels with a single barrier, and writes hi/lo via block_store.
 inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *inj, int stride, const float *weight,
                        float eps, float *rs, uint16_t *hi, uint16_t *lo, int rows, int image_stride) {
-    constexpr int F = 2, SG = 16, threads = 256 / F;
+    if (rows <= 0) return;
+    constexpr int NT = 8;
+    constexpr int CHUNK = N / NT;
+    static_assert(N == NT * CHUNK && CHUNK == 256);
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
     strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<float, 1> sums(8, cgh);
-        cgh.parallel_for(sycl::nd_range<1>{size_t(rows) * HC * threads, threads},
-                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                             const int row = it.get_group(0), t = row / HC, c = row % HC, id = it.get_local_id(0);
-                             auto sg = it.get_sub_group();
-                             float sc = 2.f * (1.f / (1.f + sycl::native::exp(-inj[t * stride + c] / float(HC))));
-                             using Vec = sycl::vec<float, F>;
-                             Vec v[K_STEPS];
-                             Vec ss(0.f);
+        cgh.parallel_for(sycl::nd_range<1>{size_t(rows) * NT, NT}, props,
+                         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                             using namespace sycl::ext::intel::esimd;
+                             slm_init<HC * NT * 16>();
+                             const int t = (int) it.get_group(0);
+                             const int tid = (int) it.get_local_id(0);
+                             const int d0 = tid * CHUNK;
+                             simd<float, CHUNK> b = block_load<float, CHUNK>(bo + size_t(t) * N + d0);
+                             simd<float, CHUNK> xs[HC];
 #pragma unroll
-                             for (int k = 0; k < K_STEPS; ++k) {
-                                 int d = 256 * k + id * F;
-                                 Vec b = *reinterpret_cast<const Vec *>(bo + t * N + d);
-                                 auto *dest = reinterpret_cast<Vec *>(r + row * N + d);
-                                 Vec x = sycl::fma(b, Vec(sc), *dest);
-                                 *dest = x;
-                                 v[k] = x;
-#pragma unroll
-                                 for (int j = 0; j < F; ++j)
-                                     ss[j] += x[j] * x[j];
+                             for (int c = 0; c < HC; ++c) {
+                                 const float e_arg = (-inj[size_t(t) * stride + c] / float(HC)) * 1.4426950408889634f;
+                                 const float sc = 2.f / (1.f + exp2(simd<float, 1>(e_arg))[0]);
+                                 const size_t row_off = (size_t(t) * HC + c) * N + d0;
+                                 simd<float, CHUNK> rv = block_load<float, CHUNK>(r + row_off);
+                                 simd<float, CHUNK> x = b * sc + rv;
+                                 block_store<float, CHUNK>(r + row_off, x);
+                                 xs[c] = x;
+                                 const float part = reduce<float>(x * x, std::plus<>());
+                                 simd<float, 4> sv_part = 0.f;
+                                 sv_part[0] = part;
+                                 slm_block_store<float, 4>(uint32_t((c * NT + tid) * 16), sv_part);
                              }
+                             barrier();
 #pragma unroll
-                             for (int off = 16 / F; off; off /= 2)
-#pragma unroll
-                                 for (int j = 0; j < F; ++j)
-                                     ss[j] += sycl::permute_group_by_xor(sg, float(ss[j]), off);
-#pragma unroll
-                             for (int off = F / 2; off; off /= 2)
-#pragma unroll
-                                 for (int j = 0; j < off; ++j)
-                                     ss[j] += ss[j + off];
-                             if ((id * F) % 32 == 0)
-                                 sums[id * F / 32] = ss[0];
-                             it.barrier(sycl::access::fence_space::local_space);
-                             int lane = sg.get_local_linear_id();
-                             float part = lane < 8 ? sums[lane] : 0.f;
-#pragma unroll
-                             for (int off = 4; off; off /= 2)
-                                 part += sycl::permute_group_by_xor(sg, part, off);
-                             float inv = sycl::rsqrt(sycl::group_broadcast(sg, part, 0) / float(N) + eps);
-                             if (id == 0)
-                                 rs[row] = inv;
-#pragma unroll
-                             for (int k = 0; k < K_STEPS; ++k) {
-                                 int d = k * 256 + id * F;
-                                 Vec x = v[k] * inv * (*reinterpret_cast<const Vec *>(weight + c * N + d));
-                                 sycl::vec<uint16_t, F> upper, lower;
-#pragma unroll
-                                 for (int j = 0; j < F; ++j) {
-                                     upper[j] = bf(x[j]);
-                                     if (lo)
-                                         lower[j] = bf(x[j] - sycl::bit_cast<float>(uint32_t(upper[j]) << 16));
+                             for (int c = 0; c < HC; ++c) {
+                                 simd<float, 32> sv = slm_block_load<float, 32>(uint32_t(c * NT * 16));
+                                 float sum = sv[0] + sv[4] + sv[8] + sv[12] + sv[16] + sv[20] + sv[24] + sv[28];
+                                 const float inv = rsqrt(simd<float, 1>(sum / float(N) + eps))[0];
+                                 if (tid == 0) rs[size_t(t) * HC + c] = inv;
+                                 simd<float, CHUNK> w = block_load<float, CHUNK>(weight + size_t(c) * N + d0);
+                                 simd<float, CHUNK> y = xs[c] * (inv * w);
+                                 simd<uint32_t, CHUNK> u = y.template bit_cast_view<uint32_t>();
+                                 simd<uint16_t, CHUNK> upper = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+                                 const size_t o = size_t(t) * image_stride + c * N + d0;
+                                 block_store<uint16_t, CHUNK>(hi + o, upper);
+                                 if (lo) {
+                                     simd<uint32_t, CHUNK> uf_u = simd<uint32_t, CHUNK>(upper) << 16;
+                                     simd<float, CHUNK> uf = uf_u.template bit_cast_view<float>();
+                                     simd<float, CHUNK> diff = y - uf;
+                                     simd<uint32_t, CHUNK> u2 = diff.template bit_cast_view<uint32_t>();
+                                     simd<uint16_t, CHUNK> lower = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
+                                     block_store<uint16_t, CHUNK>(lo + o, lower);
                                  }
-                                 size_t o = size_t(t) * image_stride + c * N + d;
-                                 *reinterpret_cast<sycl::vec<uint16_t, F> *>(hi + o) = upper;
-                                 if (lo)
-                                     *reinterpret_cast<sycl::vec<uint16_t, F> *>(lo + o) = lower;
                              }
                          });
     });

@@ -2,6 +2,8 @@
 #define DPCT_PROFILING_ENABLED
 #include "bmg_gdn_tiles.hpp"
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
@@ -213,7 +215,7 @@ gr_mix_r_kernel(const float *__restrict__ R, const float *__restrict__ rs,
         s = sycl::fma((float)x, sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -407,7 +409,7 @@ __dpct_inline__ void gr_mix_kernel(const float *__restrict__ xn,
         s = sycl::fma((float)(xn[j]), sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -2452,6 +2454,9 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     }
     check("gr_mix_r");
 }
+#if defined(STRATA_XMX_SG16) && !defined(STRATA_NO_DG2_XMX)
+class k_gr_upmix_esimd;
+#endif
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
     if (r16) return false;   // the R9700 BF16 residual is HIP-only: decline, the caller takes the plain path
@@ -2466,6 +2471,105 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 256, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
+    return true;
+#elif defined(STRATA_XMX_SG16) && !defined(STRATA_NO_DG2_XMX)
+    if (T <= 0 || HC != 4 || (LR & 15) != 0 || (N & 15) != 0) return false;
+    if (((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up) |
+          reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(rs) |
+          reinterpret_cast<uintptr_t>(w_norm)) & 63u) != 0) return false;
+    if (((reinterpret_cast<uintptr_t>(mixed) | reinterpret_cast<uintptr_t>(mixed16) |
+          reinterpret_cast<uintptr_t>(mixed_h)) & 63u) != 0) return false;
+    sycl::queue* q = strata::q_of(stream);
+    if (!q || !strata::prefill::use_bmg_gdn_tiles(*q, T)) return false;
+    constexpr int MT = 4, TM = MT * 8, TN = 16;
+    const int ntm = ((int) T + TM - 1) / TM;
+    const int ntn = N / TN;
+    const int gmb = (ntm + 3) / 4, gnb = (ntn + 3) / 4;
+    const uint32_t* Au = reinterpret_cast<const uint32_t*>(lo16);
+    const uint32_t* Wu = reinterpret_cast<const uint32_t*>(w_up);
+    const unsigned a_w = (unsigned) LR * 2 - 1, a_h = (unsigned) T - 1, a_p = (unsigned) LR * 2 - 1;
+    const unsigned b_w = (unsigned) LR * 2 - 1, b_h = (unsigned) D - 1, b_p = (unsigned) LR * 2 - 1;
+    const unsigned r_w = (unsigned) D * 4 - 1, r_h = (unsigned) T - 1, r_p = (unsigned) D * 4 - 1;
+    const unsigned rs_w = (unsigned) HC * 4 - 1, rs_h = (unsigned) T - 1, rs_p = (unsigned) HC * 4 - 1;
+    const unsigned mf_w = (unsigned) N * 4 - 1, mf_h = (unsigned) T - 1, mf_p = (unsigned) N * 4 - 1;
+    const unsigned m16_w = (unsigned) N * 2 - 1, m16_h = (unsigned) T - 1, m16_p = (unsigned) N * 2 - 1;
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        h.parallel_for<k_gr_upmix_esimd>(sycl::nd_range<1>((size_t) gmb * gnb * 16, 1), props,
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                using namespace sycl::ext::intel::esimd;
+                constexpr auto PA = xmx::dpas_argument_type::bf16;
+                const int gid = (int) it.get_group(0);
+                const int grp = 4, per = 16;
+                const int g = gid / per, r = gid % per;
+                const int mt = (g % gmb) * grp + r / grp;
+                const int nt = (g / gmb) * grp + r % grp;
+                if (mt >= ntm || nt >= ntn) return;
+                const int m0 = mt * TM, n0 = nt * TN;
+                simd<float, 128> s[MT];
+#pragma unroll
+                for (int i = 0; i < MT; ++i) s[i] = 0.0f;
+                simd<float, HC * 8> rsv[MT];
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    const int row0 = m0 + 8 * i;
+                    if (row0 < T) rsv[i] = load_2d<float, HC, 8, 1, false, false>(rs, rs_w, rs_h, rs_p, 0, row0);
+                }
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    simd<float, 128> acc[MT];
+#pragma unroll
+                    for (int i = 0; i < MT; ++i) acc[i] = 0.0f;
+                    for (int k = 0; k < LR; k += 16) {
+                        const int kd = k / 2;
+                        simd<uint32_t, TM * 8> a = load_2d<uint32_t, 8, TM, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+                        simd<uint32_t, 128> bw = load_2d<uint32_t, 8, 16, 1, true, false>(Wu, b_w, b_h, b_p, kd, c * N + n0);
+                        simd<int, 128> bc = bw.template bit_cast_view<int>();
+                        if (k + 32 < LR) {
+                            sycl::ext::oneapi::experimental::properties pfp{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
+                            const int kp = (k + 32) / 2;
+                            prefetch_2d<uint32_t, 8, TM, 1>(Au, a_w, a_h, a_p, kp, m0, pfp);
+                            prefetch_2d<uint32_t, 8, 16, 1>(Wu, b_w, b_h, b_p, kp, c * N + n0, pfp);
+                        }
+#pragma unroll
+                        for (int i = 0; i < MT; ++i) {
+                            simd<int, 64> ai = a.template select<64, 1>(64 * i).template bit_cast_view<int>();
+                            acc[i] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i], bc, ai);
+                        }
+                    }
+                    simd<float, 16> wv = block_load<float, 16>(w_norm + c * N + n0);
+#pragma unroll
+                    for (int i = 0; i < MT; ++i) {
+                        const int row0 = m0 + 8 * i;
+                        if (row0 >= T) continue;
+                        simd<float, 128> rv = load_2d<float, 16, 8, 1, false, false>(R, r_w, r_h, r_p, c * N + n0, row0);
+                        simd<float, 128> sig = 1.0f / (1.0f + exp2(-acc[i] * 1.4426950408889634f));
+#pragma unroll
+                        for (int rr = 0; rr < 8; ++rr) {
+                            const float sc = rsv[i][rr * HC + c];
+                            s[i].template select<16, 1>(rr * 16) += (rv.template select<16, 1>(rr * 16) * sc * wv) * sig.template select<16, 1>(rr * 16);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    const int row0 = m0 + 8 * i;
+                    if (row0 >= T) continue;
+                    s[i] *= (1.0f / float(HC));
+                    if (mixed) store_2d<float, 16, 8>(mixed, mf_w, mf_h, mf_p, n0, row0, s[i]);
+                    if (mixed16) {
+                        simd<uint32_t, 128> u = s[i].template bit_cast_view<uint32_t>();
+                        simd<uint16_t, 128> bf = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+                        store_2d<uint16_t, 16, 8>(mixed16, m16_w, m16_h, m16_p, n0, row0, bf);
+                    }
+                    if (mixed_h) {
+                        simd<sycl::half, 128> hh = s[i];
+                        simd<uint16_t, 128> h16 = hh.template bit_cast_view<uint16_t>();
+                        store_2d<uint16_t, 16, 8>(mixed_h, m16_w, m16_h, m16_p, n0, row0, h16);
+                    }
+                }
+            });
+    });
     return true;
 #else
     (void) lo16; (void) w_up; (void) R; (void) rs; (void) w_norm; (void) mixed; (void) mixed16; (void) mixed_h;
@@ -2914,8 +3018,87 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
+            static const bool no_esimd_pair = std::getenv("STRATA_GDN_NO_ESIMD_PAIR") != nullptr;
             const char* reg_qk = std::getenv("STRATA_SYCL_GDN_PREFILL_REG_QK");
-            if ((!reg_qk || reg_qk[0] == '1') && gdn_use_paired_inputs(stream, T)) {
+            if (!no_esimd_pair && HV == 2 * HK && S == 128 && T >= 128) {
+                constexpr int NCB16 = S / 16;
+                auto esimd_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::intel::experimental::grf_size<256>};
+                strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+                    cgh.parallel_for<class k_gdn_esimd_pair>(
+                        sycl::nd_range<1>(size_t(HK * NCB16) * RG, RG), esimd_props,
+                        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                            using namespace sycl::ext::intel::esimd;
+                            slm_init<1024>();
+                            const int gid = (int) it.get_group(0);
+                            const int rg = (int) it.get_local_id(0);
+                            const int qh = gid / NCB16, cb = gid % NCB16;
+                            const int head0 = qh, head1 = qh + HK, col0 = cb * 16;
+                            const size_t rs = size_t(HV) * S;
+                            float* base0 = state + (size_t(rg * RPG) * HV + head0) * S + col0;
+                            float* base1 = state + (size_t(rg * RPG) * HV + head1) * S + col0;
+                            simd<float, 16> s0[RPG], s1[RPG];
+#pragma unroll
+                            for (int r = 0; r < RPG; ++r) {
+                                s0[r] = block_load<float, 16>(base0 + size_t(r) * rs);
+                                s1[r] = block_load<float, 16>(base1 + size_t(r) * rs);
+                            }
+                            const float inv_sqrt_s = rsqrt(simd<float, 1>(float(S)))[0];
+                            for (int64_t t = 0; t < T; ++t) {
+                                const float* ht = h + t * C;
+                                simd<float, RPG> qq = block_load<float, RPG>(ht + qh * S + rg * RPG);
+                                simd<float, RPG> kk = block_load<float, RPG>(ht + HK * S + qh * S + rg * RPG);
+                                simd<float, 16> v0 = block_load<float, 16>(ht + 2 * HK * S + head0 * S + col0);
+                                simd<float, 16> v1 = block_load<float, 16>(ht + 2 * HK * S + head1 * S + col0);
+                                const float g0 = exp2(simd<float, 1>(gate[t * HV + head0] * 1.4426950408889634f))[0];
+                                const float g1 = exp2(simd<float, 1>(gate[t * HV + head1] * 1.4426950408889634f))[0];
+                                const float bt0 = beta[t * HV + head0], bt1 = beta[t * HV + head1];
+                                simd<float, 16> kv0 = 0.0f, kv1 = 0.0f;
+#pragma unroll
+                                for (int r = 0; r < RPG; ++r) {
+                                    const float kr = kk[r];
+                                    kv0 += s0[r] * kr;
+                                    kv1 += s1[r] * kr;
+                                }
+                                slm_block_store<float, 16>(uint32_t(rg * 64), kv0);
+                                slm_block_store<float, 16>(uint32_t(256 + rg * 64), kv1);
+                                barrier();
+                                simd<float, 64> pkv0 = slm_block_load<float, 64>(0u);
+                                simd<float, 64> pkv1 = slm_block_load<float, 64>(256u);
+                                simd<float, 16> kvc0 = ((pkv0.select<16, 1>(0) + pkv0.select<16, 1>(16)) + pkv0.select<16, 1>(32)) + pkv0.select<16, 1>(48);
+                                simd<float, 16> kvc1 = ((pkv1.select<16, 1>(0) + pkv1.select<16, 1>(16)) + pkv1.select<16, 1>(32)) + pkv1.select<16, 1>(48);
+                                simd<float, 16> d0 = (v0 - kvc0 * g0) * bt0;
+                                simd<float, 16> d1 = (v1 - kvc1 * g1) * bt1;
+                                simd<float, 16> o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+                                for (int r = 0; r < RPG; ++r) {
+                                    const float kr = kk[r], qr = qq[r];
+                                    s0[r] = s0[r] * g0 + d0 * kr;
+                                    o0 += s0[r] * qr;
+                                    s1[r] = s1[r] * g1 + d1 * kr;
+                                    o1 += s1[r] * qr;
+                                }
+                                slm_block_store<float, 16>(uint32_t(512 + rg * 64), o0);
+                                slm_block_store<float, 16>(uint32_t(768 + rg * 64), o1);
+                                barrier();
+                                if (rg == 0) {
+                                    simd<float, 64> po0 = slm_block_load<float, 64>(512u);
+                                    simd<float, 16> oc0 = (((po0.select<16, 1>(0) + po0.select<16, 1>(16)) + po0.select<16, 1>(32)) + po0.select<16, 1>(48)) * inv_sqrt_s;
+                                    block_store<float, 16>(y + (t * HV + head0) * S + col0, oc0);
+                                } else if (rg == 1) {
+                                    simd<float, 64> po1 = slm_block_load<float, 64>(768u);
+                                    simd<float, 16> oc1 = (((po1.select<16, 1>(0) + po1.select<16, 1>(16)) + po1.select<16, 1>(32)) + po1.select<16, 1>(48)) * inv_sqrt_s;
+                                    block_store<float, 16>(y + (t * HV + head1) * S + col0, oc1);
+                                }
+                            }
+#pragma unroll
+                            for (int r = 0; r < RPG; ++r) {
+                                block_store<float, 16>(base0 + size_t(r) * rs, s0[r]);
+                                block_store<float, 16>(base1 + size_t(r) * rs, s1[r]);
+                            }
+                        });
+                });
+            } else if ((!reg_qk || reg_qk[0] == '1') && gdn_use_paired_inputs(stream, T)) {
                 strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
                     sycl::local_accessor<float, 1> partial(2 * RG * CB, cgh);
                     cgh.parallel_for<class GdnPairedRegisterQk>(
@@ -2955,19 +3138,29 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
         }
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
+                sycl::ext::intel::experimental::grf_size<256>};
 
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<
-                    dpct_kernel_name<class gdn_out_norm_kernel_43e92c>>(
-                    sycl::nd_range<3>(sycl::range(1, HV, (unsigned)T) *
-                                          sycl::range(1, 1, S),
-                                      sycl::range(1, 1, S)),
+                ->template parallel_for<class k_gdn_out_norm_esimd>(
+                    sycl::nd_range<1>(size_t(T) * HV, 8),
                     exp_props,
-                    [=](sycl::nd_item<3> item_ct1)
-                        [[sycl::reqd_sub_group_size(32)]] {
-                            gdn_out_norm_kernel(z, gamma, eps, y, y16, ld16);
-                        });
+                    [=](sycl::nd_item<1> ndi) SYCL_ESIMD_KERNEL {
+                        using namespace sycl::ext::intel::esimd;
+                        const size_t gid = ndi.get_global_id(0);
+                        const int64_t t = int64_t(gid / HV);
+                        const int head = int(gid % HV);
+                        const size_t at = size_t(t) * HV * S + size_t(head) * S;
+                        simd<float, S> oc = block_load<float, S>(y + at);
+                        simd<float, S> gm = block_load<float, S>(gamma);
+                        simd<float, S> zv = block_load<float, S>(z + at);
+                        const float ss = reduce<float>(oc * oc, std::plus<>());
+                        const float inv = rsqrt(simd<float, 1>(ss / float(S) + eps))[0];
+                        simd<float, S> sig = 1.f / (1.f + exp2(-zv * 1.4426950408889634f));
+                        simd<float, S> v = oc * inv * gm * sig;
+                        simd<sycl::half, S> vh = v;
+                        block_store<uint16_t, S>(y16 + size_t(t) * ld16 + size_t(head) * S,
+                                                 vh.template bit_cast_view<uint16_t>());
+                    });
         }
     }
     check("gdn_recurrence");
@@ -3181,21 +3374,28 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
         {
+            constexpr int NT = N / 256;
+            static_assert(N == NT * 256);
             auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
+                sycl::ext::intel::experimental::grf_size<256>};
 
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<
-                    dpct_kernel_name<class moe_combine4_kernel_1c986f>>(
-                    sycl::nd_range<3>(
-                        sycl::range(1, 1, blocks_for(T * (N / 4))) *
-                            sycl::range(1, 1, 256),
-                        sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        moe_combine4_kernel(
-                            Dm, slot, w,
-                            reinterpret_cast<const sycl::float4 *>(shared), sg,
-                            reinterpret_cast<sycl::float4 *>(bo), T, row_sd);
+                ->template parallel_for<class k_moe_combine_esimd>(
+                    sycl::nd_range<1>(size_t(T) * NT, NT),
+                    exp_props,
+                    [=](sycl::nd_item<1> ndi) SYCL_ESIMD_KERNEL {
+                        using namespace sycl::ext::intel::esimd;
+                        const int64_t t = int64_t(ndi.get_group(0));
+                        const int d0 = int(ndi.get_local_id(0)) * 256;
+                        const float sg_t = 1.f / (1.f + exp2(simd<float, 1>(-sg[t] * 1.4426950408889634f))[0]);
+                        simd<float, 256> acc = block_load<float, 256>(shared + size_t(t) * N + d0) * sg_t;
+#pragma unroll
+                        for (int k = 0; k < KU; ++k) {
+                            const int64_t r = slot[t * KU + k];
+                            const float wk = w[t * KU + k] * (row_sd ? row_sd[r] : 1.f);
+                            acc += block_load<float, 256>(Dm + size_t(r) * N + d0) * wk;
+                        }
+                        block_store<float, 256>(bo + size_t(t) * N + d0, acc);
                     });
         }
         check("moe_combine");
