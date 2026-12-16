@@ -162,7 +162,7 @@ private:
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int window_base_ = 2048;        ///< the configured window; auto mode may shorten it per request
     bool auto_window_ = false;      ///< STRATA_DF2_WINDOW_AUTO (default on; off when STRATA_DF2_WINDOW is set)
-    void apply_auto_window(const int32_t* ids, int64_t n);
+    void apply_auto_window(const int32_t* ids, int64_t n, int64_t prompt_n);
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use)

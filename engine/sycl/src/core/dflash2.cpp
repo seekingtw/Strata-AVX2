@@ -522,7 +522,7 @@ void Dflash2Drafter::set_window(int w) {
     window_ = w;
 }
 
-void Dflash2Drafter::apply_auto_window(const int32_t* ids, int64_t n) {
+void Dflash2Drafter::apply_auto_window(const int32_t* ids, int64_t n, int64_t prompt_n) {
     if (!auto_window_) return;
     int target = window_base_;
     double ratio = 0.0;
@@ -541,15 +541,17 @@ void Dflash2Drafter::apply_auto_window(const int32_t* ids, int64_t n) {
             ++tot;
             if (!seen.insert(h).second) ++hit;
         }
-        // A prompt whose last 2048 tokens are dominated by repeated 8-grams (record/log/template
-        // lists) uses the shorter window; natural documents stay at the pack window.
+        // Repetitive lists (>=50% repeated 8-grams) use 640; long non-repetitive prompts use 1024
+        // (round 15: 12K docs 31.9 vs 29.6 tok/s, 16K docs 41.1 vs 38.9); shorter non-repetitive
+        // prompts keep the pack window (4K docs: 1024 was much slower).
         if (tot > 0) {
             ratio = (double) hit / (double) tot;
-            if (ratio >= 0.30) target = 640;
+            if (ratio >= 0.50) target = 640;
+            else if (prompt_n >= 8192) target = 1024;
         }
     }
     if (target != window_base_ || (ids && n >= 2048))
-        std::fprintf(stderr, "strata dflash2: auto window %d (8-gram repeat %.2f, prompt %lld)\n", target, ratio, (long long) n);
+        std::fprintf(stderr, "strata dflash2: auto window %d (8-gram repeat %.2f, prompt %lld)\n", target, ratio, (long long) prompt_n);
     set_window(target);
 }
 
@@ -557,7 +559,7 @@ void Dflash2Drafter::auto_window_for_prompt(const int64_t* ids, int64_t n) {
     if (!auto_window_ || !ids || n < 2048) return;
     std::vector<int32_t> last((size_t) 2048);
     for (int i = 0; i < 2048; ++i) last[(size_t) i] = (int32_t) ids[(size_t) (n - 2048 + i)];
-    apply_auto_window(last.data(), (int64_t) last.size());
+    apply_auto_window(last.data(), (int64_t) last.size(), n);
 }
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) try {
@@ -777,7 +779,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     }
     if ((int64_t) cur_.hist.size() > resume) { cur_.hist.resize((size_t) resume); cur_.truncate(resume, N_); }
     if (!covered) cur_.hist.assign(ids, ids + resume);
-    apply_auto_window(ids, n);
+    apply_auto_window(ids, n, n);
     // the window the first draft reads, below `resume` (the prompt's own taps cover [resume, n)): every slot that does not hold its row is rebuilt from the log
     int64_t rebuilt = 0, missing = 0;
     const int64_t lo = std::max<int64_t>(0, n - (window_ - 1)), hi = resume;
